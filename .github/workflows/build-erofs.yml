@@ -1,0 +1,235 @@
+name: GSI ext4 -> EROFS (kernel 5.10)
+
+on:
+  workflow_dispatch:
+    inputs:
+      gsi_url:
+        description: "Link direto da GSI (.img.xz, .img.gz, .img ou sparse)"
+        required: true
+        type: string
+      name:
+        description: "Nome base do arquivo de saida (vazio = deduz do link)"
+        required: false
+        default: ""
+        type: string
+      userdata_size:
+        description: "KEY_USERDATA_SIZE para o comando DSU (bytes)"
+        required: false
+        default: "8589934592"
+        type: string
+      erofs_utils_ref:
+        description: "Tag do erofs-utils para compilar (ex: v1.8.6). Vazio = usa o do apt"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      WORK: /mnt/work
+
+    steps:
+      - name: Preparar pasta de trabalho (/mnt tem mais espaco que /)
+        run: |
+          sudo mkdir -p "$WORK/out" "$WORK/mnt"
+          sudo chown -R "$USER":"$USER" "$WORK"
+          df -h / /mnt
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          PKGS="android-sdk-libsparse-utils xxd xz-utils curl"
+          if [ -z "${{ inputs.erofs_utils_ref }}" ]; then
+            PKGS="$PKGS erofs-utils"
+          else
+            PKGS="$PKGS git build-essential autoconf automake libtool pkg-config liblz4-dev uuid-dev zlib1g-dev"
+          fi
+          sudo apt-get install -y --no-install-recommends $PKGS
+
+      - name: Compilar erofs-utils (so se uma tag foi informada)
+        if: ${{ inputs.erofs_utils_ref != '' }}
+        env:
+          EROFS_REF: ${{ inputs.erofs_utils_ref }}
+        run: |
+          git clone --depth 1 --branch "$EROFS_REF" https://github.com/erofs/erofs-utils.git /tmp/erofs-utils
+          cd /tmp/erofs-utils
+          ./autogen.sh
+          ./configure --disable-fuse
+          make -j"$(nproc)"
+          sudo make install
+
+      - name: Mostrar versao do mkfs.erofs
+        run: |
+          which mkfs.erofs dump.erofs
+          mkfs.erofs --version || true
+
+      - name: Definir nome
+        id: vars
+        env:
+          GSI_URL: ${{ inputs.gsi_url }}
+          NAME_IN: ${{ inputs.name }}
+        run: |
+          if [ -n "$NAME_IN" ]; then
+            N="$NAME_IN"
+          else
+            N=$(basename "${GSI_URL%%[?#]*}")
+            N=${N%.xz}
+            N=${N%.gz}
+            N=${N%.img}
+          fi
+          N=$(printf '%s' "$N" | tr -c 'A-Za-z0-9._-' '_')
+          [ -n "$N" ] || N=gsi
+          echo "name=$N" >> "$GITHUB_OUTPUT"
+          echo "Nome base: $N"
+
+      - name: Baixar a GSI
+        env:
+          GSI_URL: ${{ inputs.gsi_url }}
+        run: |
+          cd "$WORK"
+          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -sS -o download.bin "$GSI_URL"
+          ls -lh download.bin
+
+      - name: Descompactar (xz ou gz) e converter sparse para raw
+        run: |
+          cd "$WORK"
+
+          # xz? (magic fd377a585a00)
+          if [ "$(xxd -p -l6 download.bin)" = "fd377a585a00" ]; then
+            echo "Arquivo xz, descompactando..."
+            xz -dc -T0 download.bin > gsi.img
+            rm -f download.bin
+          elif [ "$(xxd -p -l2 download.bin)" = "1f8b" ]; then
+            echo "Arquivo gzip, descompactando..."
+            gzip -dc download.bin > gsi.img
+            rm -f download.bin
+          else
+            mv download.bin gsi.img
+          fi
+
+          # sparse? (magic 3aff26ed)
+          if [ "$(xxd -p -l4 gsi.img)" = "3aff26ed" ]; then
+            echo "Imagem sparse, convertendo com simg2img..."
+            simg2img gsi.img gsi_raw.img
+            rm -f gsi.img
+          else
+            mv gsi.img gsi_raw.img
+          fi
+
+          ls -lh gsi_raw.img
+          df -h /mnt
+
+      - name: Gerar EROFS (formula lz4hc,12 / bloco 4096)
+        env:
+          N: ${{ steps.vars.outputs.name }}
+        run: |
+          cd "$WORK"
+          RAW=gsi_raw.img
+          OUT="out/${N}_erofs.img"
+          BAD='big_pcluster|fragments|dedupe|ztailpacking|compr_cfgs|compr_head2|48bit|device_table'
+
+          # Se ja for EROFS (magic e2e1f5e0 no offset 1024) com features basicas, usa direto
+          DIRECT=0
+          if [ "$(xxd -p -s 1024 -l4 "$RAW")" = "e2e1f5e0" ]; then
+            echo "A imagem ja e EROFS:"
+            dump.erofs -s "$RAW" | grep -E "blocksize|features" || true
+            if dump.erofs -s "$RAW" | grep -i "features" | grep -qE "$BAD"; then
+              echo "Features modernas encontradas, vai remontar e regerar."
+            elif [ "$(xxd -p -s 1036 -l1 "$RAW")" != "0c" ]; then
+              echo "Bloco diferente de 4096, vai remontar e regerar."
+            else
+              echo "Features basicas, usando a imagem direto."
+              mv "$RAW" "$OUT"
+              DIRECT=1
+            fi
+          fi
+
+          if [ "$DIRECT" = "0" ]; then
+            # sudo no mount e no mkfs: mantem os xattrs do SELinux
+            sudo mount -o loop,ro "$RAW" mnt
+            sudo mkfs.erofs -zlz4hc,12 -b 4096 -T 1230768000 --ignore-mtime "$OUT" mnt > /dev/null
+            sudo umount mnt
+            sudo chown "$USER":"$USER" "$OUT"
+          fi
+
+          ls -lh "$OUT"
+
+      - name: Validar resultado
+        id: check
+        env:
+          N: ${{ steps.vars.outputs.name }}
+        run: |
+          cd "$WORK"
+          OUT="out/${N}_erofs.img"
+          BAD='big_pcluster|fragments|dedupe|ztailpacking|compr_cfgs|compr_head2|48bit|device_table'
+
+          INFO=$(dump.erofs -s "$OUT" | grep -i "features" || true)
+          echo "$INFO"
+
+          # blkszbits fica no byte 12 do superbloco (offset 1024+12); 0c = 2^12 = 4096
+          BLKBITS=$(xxd -p -s 1036 -l1 "$OUT")
+          echo "blkszbits: 0x$BLKBITS"
+          if [ "$BLKBITS" != "0c" ]; then
+            echo "::error::blocksize diferente de 4096"; exit 1
+          fi
+          echo "blocksize: 4096"
+          if echo "$INFO" | grep -i "features" | grep -qE "$BAD"; then
+            echo "::error::Feature que o kernel 5.10 nao le. NAO instalar."; exit 1
+          fi
+
+          SIZE=$(stat -c%s "$OUT")
+          if [ $((SIZE % 4096)) -ne 0 ]; then
+            echo "::error::Tamanho ($SIZE) nao e multiplo de 4096"; exit 1
+          fi
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Tamanho (KEY_SYSTEM_SIZE): $SIZE"
+
+      - name: Gerar INSTALL.txt e resumo
+        env:
+          N: ${{ steps.vars.outputs.name }}
+          SIZE: ${{ steps.check.outputs.size }}
+          USERDATA: ${{ inputs.userdata_size }}
+        run: |
+          cd "$WORK"
+          {
+            echo "Imagem: ${N}_erofs.img"
+            echo "KEY_SYSTEM_SIZE: ${SIZE}"
+            echo
+            echo "adb shell gsi_tool wipe   (se ja houver GSI instalada via DSU)"
+            echo
+            echo "adb push ${N}_erofs.img /sdcard/ && adb shell am start-activity -n com.android.dynsystem/com.android.dynsystem.VerificationActivity -a android.os.image.action.START_INSTALL -d file:///sdcard/${N}_erofs.img --el KEY_SYSTEM_SIZE ${SIZE} --el KEY_USERDATA_SIZE ${USERDATA}"
+            echo
+            echo "Depois de iniciar a GSI (Termux):"
+            echo "grep -E \" / | /vendor | /product \" /proc/mounts   (terceira coluna = erofs)"
+          } > out/INSTALL.txt
+
+          {
+            echo "### GSI convertida: \`${N}_erofs.img\`"
+            echo
+            echo "- KEY_SYSTEM_SIZE: \`${SIZE}\`"
+            echo
+            echo '```'
+            cat out/INSTALL.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enviar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.vars.outputs.name }}_erofs
+          path: |
+            /mnt/work/out/${{ steps.vars.outputs.name }}_erofs.img
+            /mnt/work/out/INSTALL.txt
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Garantir umount
+        if: always()
+        run: sudo umount "$WORK/mnt" 2>/dev/null || true
