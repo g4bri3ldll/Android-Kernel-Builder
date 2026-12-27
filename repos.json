@@ -2,10 +2,10 @@
     "kernelSource": {
       "name": "hawaiip",
       "repo": "https://github.com/g4bri3ldll/motorola_source_code_hawaiip",
-      "branch": "susfs_bakasu",
+      "branch": "susfs_ksun",
       "device": "p410ae"
     },
-    "withKernelSU": true,
+    "withKernelSU": false,
     "toolchains": [
       {
         "repo": "https://android.googlesource.com/platform/prebuilts/gas/linux-x86",
