@@ -2,7 +2,7 @@
     "kernelSource": {
       "name": "hawaiip",
       "repo": "https://github.com/g4bri3ldll/motorola_source_code_hawaiip",
-      "branch": "cip_merge",
+      "branch": "susfs_bakasu",
       "device": "p410ae"
     },
     "withKernelSU": true,
