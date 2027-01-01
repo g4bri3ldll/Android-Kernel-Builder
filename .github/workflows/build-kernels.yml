@@ -435,3 +435,9 @@ jobs:
           path: bootout/*.img
           if-no-files-found: error
           retention-days: 7
+
+      - name: "Upload Module.symvers"
+        uses: actions/upload-artifact@v4
+        with:
+          name: Module.symvers
+          path: ./${{ env.kernelDir }}/${{ env.OUT_DIR }}/Module.symvers    
